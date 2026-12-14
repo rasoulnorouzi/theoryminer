@@ -1,5 +1,6 @@
 <!DOCTYPE html>
-<!-- The page of theoryminer.draw_map(). Python fills in four placeholders: the title, Cytoscape.js,
+<!-- The fallback page of theoryminer.draw_map(engine="cytoscape"), for a browser without WebGL.
+     Python fills in four placeholders: the title, Cytoscape.js,
      the fcose layout and the data. Do not write a placeholder name in a comment: it would be filled too. -->
 <html lang="en">
 <head>
@@ -74,6 +75,18 @@
 cytoscape.use(cytoscapeFcose);
 
 const DATA = __DATA__;
+
+// The edges and the relations come as tables: the column names once, then one row per item. This keeps
+// the page small. Here they become objects again, and the relations get their rel_id as key.
+function fromTable(table) {
+  return table.rows.map(row => {
+    const item = {};
+    table.columns.forEach((column, k) => { item[column] = row[k]; });
+    return item;
+  });
+}
+DATA.edges = fromTable(DATA.edges);
+DATA.relations = Object.fromEntries(fromTable(DATA.relations).map(r => [r.rel_id, r]));
 const HOVER_SENTENCES = 3;     // the hover card of an edge shows this many different sentences
 const HOVER_MEMBERS = 8;       // the hover card of a node shows this many member spans
 const PANEL_MEMBERS = 50;      // the panel of a node shows this many member spans
@@ -152,12 +165,14 @@ function sourceLong(ev) {
 }
 // The evidence of an edge, one entry per sentence. Two relations of one sentence on one edge
 // ("social media -> body image" and "social media -> beauty standards") show as one sentence.
+// The page data holds each sentence text once; a relation holds the index of its text.
 function evidenceOf(d) {
   const bySentence = new Map();
   for (const id of d.rel_ids) {
     const r = DATA.relations[id];
-    if (!bySentence.has(r.sent_id)) bySentence.set(r.sent_id, { ...r, pairs: [] });
-    bySentence.get(r.sent_id).pairs.push(`${r.cause} → ${r.effect}`);
+    const key = `${r.doc_id}|${r.sent_id}`;
+    if (!bySentence.has(key)) bySentence.set(key, { ...r, sentence: DATA.sentences[r.sentence], pairs: [] });
+    bySentence.get(key).pairs.push(`${r.cause} → ${r.effect}`);
   }
   return [...bySentence.values()];
 }

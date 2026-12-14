@@ -29,3 +29,6 @@ tutorials/workshop
 # The documentation: the built book, and the reference pages that docs/make_api.py writes
 docs/book/
 docs/src/reference/
+
+# The JavaScript build folder of the map page (js/README.md)
+js/node_modules/

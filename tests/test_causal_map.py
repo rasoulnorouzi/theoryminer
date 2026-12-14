@@ -5,11 +5,13 @@ a self-loop, and one paper that repeats a claim.
 """
 
 import csv
+from pathlib import Path
 
 import networkx as nx
 import pytest
 
 from theoryminer import causal_map, draw_map, save_map
+from theoryminer.causal_map import DATA_DIR, _page_data
 
 
 def relation(rel_id, doc_id, cause, effect, sentence="A sentence.", sent_id=None):
@@ -201,7 +203,7 @@ def test_draw_map_in_a_script_writes_one_offline_page(tmp_path, monkeypatch):
     papers = [{"doc_id": "p1", "file": "p1.pdf", "doi": "10.1000/xyz", "title": "A title"}]
     draw_map(causal_map(relations, NAMES, min_sentences=1), papers=papers)
     page = (tmp_path / "causal_map.html").read_text(encoding="utf-8")
-    assert "cytoscape" in page
+    assert "window.TM" in page                                 # the default page is the sigma (WebGL) page
     assert "10.1000/xyz" in page
     assert "Stress <\\/script> harms health." in page         # the sentence cannot end the script block
     assert "<script src" not in page                           # no outside file: the page works offline
@@ -213,13 +215,57 @@ def test_draw_map_with_save_writes_that_file(tmp_path):
     assert (tmp_path / "out" / "map.html").is_file()
 
 
-def test_each_placeholder_is_filled_once(tmp_path):
+@pytest.mark.parametrize("engine, library_marks", [
+    ("sigma", ["Alexis Jacomy", "Permission is hereby granted"]),
+    ("cytoscape", ["The Cytoscape Consortium", "iVis-at-Bilkent"]),
+])
+def test_each_placeholder_is_filled_once(tmp_path, engine, library_marks):
     # A placeholder name in a comment of the template would copy the whole library or the data twice.
-    draw_map(causal_map(RELATIONS, NAMES, min_sentences=1), save=str(tmp_path / "map.html"))
+    draw_map(causal_map(RELATIONS, NAMES, min_sentences=1), save=str(tmp_path / "map.html"), engine=engine)
     page = (tmp_path / "map.html").read_text(encoding="utf-8")
-    assert page.count("The Cytoscape Consortium") == 1
-    assert page.count("iVis-at-Bilkent") == 1
-    assert "cytoscapeFcose" in page
+    for mark in library_marks:
+        assert page.count(mark) == 1
+    for placeholder in ["__TITLE__", "__DATA__", "__SIGMA__", "__CYTOSCAPE__", "__LAYOUT__"]:
+        assert placeholder not in page
+
+
+def test_the_cytoscape_engine_writes_the_fallback_page(tmp_path):
+    draw_map(causal_map(RELATIONS, NAMES, min_sentences=1), save=str(tmp_path / "map.html"), engine="cytoscape")
+    page = (tmp_path / "map.html").read_text(encoding="utf-8")
+    assert "cytoscape.use(cytoscapeFcose)" in page
+    assert "window.TM" not in page
+
+
+def test_draw_map_rejects_an_unknown_engine():
+    with pytest.raises(ValueError, match="unknown engine 'webgl'"):
+        draw_map(causal_map(RELATIONS, NAMES, min_sentences=1), engine="webgl")
+
+
+def test_the_page_stores_each_sentence_once():
+    # Two relations of one sentence: the page holds the text once, and both relations point to it.
+    relations = [relation("r1", "p1", "loneliness", "health", "Loneliness harms health and stress.", "s1"),
+                 relation("r2", "p1", "loneliness", "stress", "Loneliness harms health and stress.", "s1")]
+    data = _page_data(causal_map(relations, NAMES, min_sentences=1), None)
+    assert data["sentences"] == ["Loneliness harms health and stress."]
+    rows = data["relations"]["rows"]
+    sentence_column = data["relations"]["columns"].index("sentence")
+    assert [row[sentence_column] for row in rows] == [0, 0]
+
+
+def test_the_page_tables_lead_back_to_each_relation_and_edge():
+    cmap = causal_map(RELATIONS, NAMES, min_papers=2, min_sentences=1)
+    data = _page_data(cmap, None)
+    relation_ids = [row[0] for row in data["relations"]["rows"]]
+    assert sorted(relation_ids) == sorted(cmap["relations"])
+    edge_ids = [row[0] for row in data["edges"]["rows"]]
+    assert len(edge_ids) == len(cmap["edges"]) + len(cmap["hidden"])       # the hidden edges too
+    assert data["edges"]["columns"][:3] == ["edge_id", "source", "target"]
+
+
+def test_the_bundle_licence_file_lists_each_package():
+    licences = (Path(DATA_DIR) / "sigma-bundle-LICENSES.md").read_text(encoding="utf-8")
+    for package in ["sigma", "graphology", "graphology-layout-forceatlas2", "graphology-utils", "events"]:
+        assert f"## {package} " in licences
 
 
 def test_the_default_hides_edges_with_one_relation():

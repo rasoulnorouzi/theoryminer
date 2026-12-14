@@ -40,10 +40,19 @@ MIN_SHARE = 0.67      # a two-way pair gets one direction when one side has 2/3 
 DIRECTIONS = ["one-way", "dominant", "minority", "contested"]
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-PAGE_TEMPLATE = os.path.join(DATA_DIR, "causal_map.html")     # the page, with three placeholders
-CYTOSCAPE_JS = os.path.join(DATA_DIR, "cytoscape.min.js")      # Cytoscape.js 3.30.2, MIT licence
+# The page of draw_map() has two engines. "sigma" draws with WebGL: smooth with 10,000 nodes.
+# "cytoscape" draws without WebGL: the fallback for a browser without WebGL 2.
+ENGINES = ["sigma", "cytoscape"]
+SIGMA_PAGE = os.path.join(DATA_DIR, "causal_map_sigma.html")          # placeholders: title, bundle, data
+SIGMA_JS = os.path.join(DATA_DIR, "sigma-bundle.min.js")             # sigma.js 4, graphology, ForceAtlas2; MIT
+CYTOSCAPE_PAGE = os.path.join(DATA_DIR, "causal_map_cytoscape.html")  # placeholders: title, two scripts, data
+CYTOSCAPE_JS = os.path.join(DATA_DIR, "cytoscape.min.js")            # Cytoscape.js 3.30.2, MIT licence
 # The fcose layout (MIT licence) in the order that it needs: its base libraries first.
 LAYOUT_JS = [os.path.join(DATA_DIR, name) for name in ["layout-base.js", "cose-base.js", "cytoscape-fcose.js"]]
+# The fields of an edge and of a relation that the page reads. The page gets them as tables.
+PAGE_EDGE_COLUMNS = ["edge_id", "source", "target", "n_papers", "n_sentences", "n_relations", "rel_ids",
+                     "doc_ids", "direction", "reciprocal", "self_loop"]
+PAGE_RELATION_COLUMNS = ["rel_id", "sent_id", "doc_id", "page", "cause", "effect", "sentence"]
 DEFAULT_PAGE = "causal_map.html"   # the file that draw_map() writes outside a notebook, when save=None
 FRAME_HEIGHT = 720                 # the height of the map in a notebook cell, in pixels
 
@@ -515,33 +524,94 @@ def _paper_sources(papers):
     return sources
 
 
-def _page_data(cmap, papers):
-    """Return the data of the page: every node and edge, the sentences, the paper sources, the settings."""
+def _page_relations(cmap):
+    """Return the relations of the page and the list of sentence texts. Each text is in the list once.
+
+    One sentence often gives two or more relations. The page stores the text once, and each
+    relation keeps the index of its text ("sentence"). The rule compares the texts, so it needs no
+    unique sent_id: two harvest() runs can give the same sent_id to different sentences.
+
+    Example:
+        >>> cmap = {"relations": {"r1": {"sent_id": "s1", "doc_id": "p1", "page": 2, "cause": "a",
+        ...                              "effect": "b", "sentence": "A raises B and C."},
+        ...                       "r2": {"sent_id": "s1", "doc_id": "p1", "page": 2, "cause": "a",
+        ...                              "effect": "c", "sentence": "A raises B and C."}}}
+        >>> relations, sentences = _page_relations(cmap)
+        >>> sentences, relations["r2"]["sentence"]
+        (['A raises B and C.'], 0)
+    """
+    sentences = []
+    index_of = {}
     relations = {}
     for rel_id, relation in cmap["relations"].items():
-        relations[rel_id] = {"rel_id": rel_id, "sent_id": relation.get("sent_id", rel_id),
-                             "doc_id": relation["doc_id"], "page": relation.get("page", ""),
-                             "cause": relation["cause"], "effect": relation["effect"],
-                             "sentence": relation.get("sentence", "")}
-    return {"nodes": list(cmap["nodes"].values()), "edges": cmap["edges"] + cmap["hidden"],
-            "relations": relations, "papers": _paper_sources(papers), "settings": cmap["settings"]}
+        text = relation.get("sentence", "")
+        if text not in index_of:
+            index_of[text] = len(sentences)
+            sentences.append(text)
+        relations[rel_id] = {"sent_id": relation.get("sent_id", rel_id), "doc_id": relation["doc_id"],
+                             "page": relation.get("page", ""), "cause": relation["cause"],
+                             "effect": relation["effect"], "sentence": index_of[text]}
+    return relations, sentences
 
 
-def _page_html(cmap, papers, title):
-    """Fill the page template. Return the full HTML text of one offline page."""
-    with open(PAGE_TEMPLATE, encoding="utf-8") as fh:
-        page = fh.read()
-    with open(CYTOSCAPE_JS, encoding="utf-8") as fh:
-        cytoscape_js = fh.read()
+def _table(items, columns):
+    """Return the items as a table: the column names once, then one row of values per item.
+
+    A large map has tens of thousands of edges and relations. In a table, the page holds each key
+    name once, not once per item: a 5,000-node page gets about 40% smaller. The page turns the rows
+    back into objects when it opens.
+
+    Example:
+        >>> _table([{"a": 1, "b": 2}, {"a": 3, "b": 4}], ["a", "b"])
+        {'columns': ['a', 'b'], 'rows': [[1, 2], [3, 4]]}
+    """
+    rows = []
+    for item in items:
+        rows.append([item.get(column) for column in columns])
+    return {"columns": columns, "rows": rows}
+
+
+def _page_data(cmap, papers):
+    """Return the data of the page: every node and edge, the relations, the sentences, the paper sources, the settings.
+
+    The edges and the relations are tables (see _table()). A relation row starts with its rel_id.
+    """
+    relations, sentences = _page_relations(cmap)
+    relation_rows = []
+    for rel_id, relation in relations.items():
+        relation_rows.append({"rel_id": rel_id, **relation})
+    return {"nodes": list(cmap["nodes"].values()),
+            "edges": _table(cmap["edges"] + cmap["hidden"], PAGE_EDGE_COLUMNS),
+            "relations": _table(relation_rows, PAGE_RELATION_COLUMNS), "sentences": sentences,
+            "papers": _paper_sources(papers), "settings": cmap["settings"]}
+
+
+def _read_text(path):
+    """Return the text of a file in the package."""
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _page_scripts(engine):
+    """Return the template of the engine and {placeholder: JavaScript text} for its scripts."""
+    if engine == "sigma":
+        return _read_text(SIGMA_PAGE), {"__SIGMA__": _read_text(SIGMA_JS)}
     layout_parts = []
     for path in LAYOUT_JS:
-        with open(path, encoding="utf-8") as fh:
-            layout_parts.append(fh.read())
-    # "</" inside the data would end the <script> block early, so it is written as "<\/".
-    data = json.dumps(_page_data(cmap, papers)).replace("</", "<\\/")
+        layout_parts.append(_read_text(path))
+    scripts = {"__CYTOSCAPE__": _read_text(CYTOSCAPE_JS), "__LAYOUT__": "\n".join(layout_parts)}
+    return _read_text(CYTOSCAPE_PAGE), scripts
+
+
+def _page_html(cmap, papers, title, engine="sigma"):
+    """Fill the page template of the engine. Return the full HTML text of one offline page."""
+    page, scripts = _page_scripts(engine)
     page = page.replace("__TITLE__", html.escape(title))
-    page = page.replace("__CYTOSCAPE__", cytoscape_js)
-    page = page.replace("__LAYOUT__", "\n".join(layout_parts))
+    for placeholder, script in scripts.items():
+        page = page.replace(placeholder, script)
+    # Compact JSON: no spaces after "," and ":". "</" inside the data would end the <script> block
+    # early, so it is written as "<\/". The data goes in last, so no placeholder text inside it is filled.
+    data = json.dumps(_page_data(cmap, papers), separators=(",", ":")).replace("</", "<\\/")
     return page.replace("__DATA__", data)
 
 
@@ -575,7 +645,7 @@ def _write_page(path, page):
 
 
 def draw_map(cmap: dict, papers: list[dict] | None = None, save: str | None = None,
-             title: str = "Causal map", height: int = FRAME_HEIGHT) -> None:
+             title: str = "Causal map", height: int = FRAME_HEIGHT, engine: str = "sigma") -> None:
     """Draw the causal map as an interactive page.
 
     In a notebook, the page shows in the cell output. In a plain Python script, the function
@@ -583,6 +653,11 @@ def draw_map(cmap: dict, papers: list[dict] | None = None, save: str | None = No
     page you can hover over a node or an edge, click an edge to read all its sentences, search,
     drag, zoom, change the filters, and save a picture (PNG, JPG or SVG). The page gets every
     edge, also the hidden edges, and its sliders start at the filter values of causal_map().
+
+    The default page draws with WebGL (sigma.js). It stays smooth with 10,000 nodes. Its layout
+    runs in the background while you use the page. A map with more than 5,000 edges hides its
+    edges while you zoom or pan. A browser without WebGL 2 shows a message on that page. For that
+    browser, use engine="cytoscape".
 
     Args:
         cmap: The map to draw.
@@ -602,18 +677,28 @@ def draw_map(cmap: dict, papers: list[dict] | None = None, save: str | None = No
         height: The height of the map in a notebook cell.
             Values: a whole number of pixels.
             Default 720.
+        engine: The library that draws the page.
+            Values: "sigma" (WebGL; fast with large maps) or "cytoscape" (no WebGL; slow above about
+            1,000 nodes, because its layout runs when the page opens and blocks the page).
+            Default "sigma": the WebGL page. Use "cytoscape" only for a browser without WebGL 2.
 
     Returns:
         None. The function shows the page, or writes the file, or both.
+
+    Raises:
+        ValueError: engine is not "sigma" or "cytoscape".
 
     Example:
         >>> draw_map(cmap)                                            # doctest: +SKIP
         >>> draw_map(cmap, save="outputs/map.html")                   # doctest: +SKIP
         saved page: outputs/map.html
+        >>> draw_map(cmap, engine="cytoscape")                        # doctest: +SKIP
     """
+    if engine not in ENGINES:
+        raise ValueError(f"unknown engine {engine!r}; choose one of {ENGINES}")
     if papers is None:
         papers = cmap.get("papers")
-    page = _page_html(cmap, papers, title)
+    page = _page_html(cmap, papers, title, engine)
     if save is not None:
         _write_page(save, page)
         print(f"saved page: {save}")

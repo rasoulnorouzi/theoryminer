@@ -127,21 +127,53 @@ the file `causal_map.html`. Open that file in a web browser. The page works with
 | `title` | The title at the top of the page. | `"Causal map"` |
 | `height` | The height of the map in a notebook, in pixels. | `720` |
 | `papers` | The rows of `extract_dois()`. Use it only when you want other paper names than the ones that `harvest()` found. | `None`: the DOI and title from `harvest()` |
+| `engine` | The library that draws the page: `"sigma"` (WebGL, fast with large maps) or `"cytoscape"` (no WebGL; slow above about 1,000 nodes). | `"sigma"` |
 
 On the page, you can:
 
 - click an edge to read all its sentences, with the DOI of each paper;
 - search for a construct;
 - filter the edges by paper, by role, and by the number of papers and sentences;
+- click a node to light up its neighbours;
 - move the nodes and zoom;
-- save a picture of the map as PNG, JPG or SVG.
+- save a picture of the map as PNG, JPG or SVG: the whole map, the current view, or the selection.
 
 The page also holds the hidden edges. The filters start at the values of `causal_map()`. Move them
 down to show the hidden edges.
 
-A large map opens slowly, because the browser computes the positions of the nodes. A map with
-1,000 shown nodes takes about 1 minute to open. Use `min_papers` and `min_sentences` to make the
-map smaller.
+### Large maps
+
+The page draws with WebGL (sigma.js). It stays smooth with 10,000 nodes. These numbers come from a
+laptop with an Intel UHD 630 graphics chip (`benchmarks/map/run_benchmark.py`):
+
+| Map | Page size | Usable after | One zoom frame | One search |
+|---|---|---|---|---|
+| 1,000 nodes | 2 MB | 0.4 s | 17 ms | 0.06 s |
+| 5,000 nodes | 9 MB | 1.4 s | 17 ms | 0.17 s |
+| 10,000 nodes | 22 MB | 2.8 s | 17 ms | 0.40 s |
+
+The layout runs in the background after the page opens. The nodes move to their places while you
+use the page. The layout stops by itself, after 8 seconds for 1,000 nodes and at most 60 seconds.
+Click "Stop layout" to stop it earlier, and "Run layout" to run it again. A node that you drag
+stays where you put it.
+
+A map with more than 5,000 edges hides its edges while you zoom or pan. The edges come back when
+the view stops. This keeps the movement smooth.
+
+### A browser without WebGL
+
+The page needs WebGL 2. All current versions of Chrome, Firefox, Edge and Safari have it. A browser
+without it shows a message instead of the map. To check your browser, open `chrome://gpu` in Chrome
+or `about:support` in Firefox. Look for "WebGL2: Hardware accelerated".
+
+When a browser cannot use WebGL, make the page with the older drawing library:
+
+```python
+draw_map(cmap, engine="cytoscape")
+```
+
+This page needs no WebGL. It computes the full layout when it opens, and the browser waits for it.
+A map with 1,000 nodes takes more than 1 minute to open. Use it for small maps only.
 
 ## `save_map()`: write the files
 

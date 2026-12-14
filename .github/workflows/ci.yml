@@ -93,7 +93,10 @@ jobs:
           python -m zipfile -l dist/*.whl > wheel_files.txt
           grep "theoryminer/data/ELSST_R5.rdf.gz" wheel_files.txt
           grep "theoryminer/data/ELSST_LICENSE.md" wheel_files.txt
-          grep "theoryminer/data/causal_map.html" wheel_files.txt
+          grep "theoryminer/data/causal_map_sigma.html" wheel_files.txt
+          grep "theoryminer/data/sigma-bundle.min.js" wheel_files.txt
+          grep "theoryminer/data/sigma-bundle-LICENSES.md" wheel_files.txt
+          grep "theoryminer/data/causal_map_cytoscape.html" wheel_files.txt
           grep "theoryminer/data/cytoscape.min.js" wheel_files.txt
           grep "theoryminer/data/cytoscape-fcose.js" wheel_files.txt
           grep "theoryminer/py.typed" wheel_files.txt
@@ -119,7 +122,9 @@ jobs:
           relations = [{'rel_id': 'r1', 'doc_id': 'p1', 'page': 1, 'cause': 'a', 'effect': 'b', 'sentence': 'a causes b.'}]
           names = {0: {'central': 'a', 'members': ['a'], 'name': 'a'}, 1: {'central': 'b', 'members': ['b'], 'name': 'b'}}
           draw_map(causal_map(relations, names), save='map.html')
-          assert 'cytoscape' in open('map.html').read()
+          assert 'window.TM' in open('map.html').read()
+          draw_map(causal_map(relations, names), save='map_fallback.html', engine='cytoscape')
+          assert 'cytoscapeFcose' in open('map_fallback.html').read()
           import importlib.util
           assert importlib.util.find_spec('doi_downloader') is not None, 'the wheel did not install tmsr-doi-downloader'
           print('the installed wheel works')

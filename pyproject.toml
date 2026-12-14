@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "theoryminer"
-version = "0.3.0"
+version = "0.4.0"
 description = "Assemble theories from text: extract cause-effect claims and harmonise their constructs."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -65,4 +65,4 @@ theoryminer = ["data/*", "py.typed"]      # py.typed: editors use the type hints
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-m 'not slow'"
-markers = ["slow: downloads SocioCausaNet and a sentence-transformer (about 1 GB); run with: pytest -m slow"]
+markers = ["slow: downloads SocioCausaNet and a sentence-transformer (about 1 GB), or opens Chromium (tests/test_map_page.py); run with: pytest -m slow"]

@@ -3,6 +3,48 @@
 Each release of `theoryminer` has one section. The newest release is first.
 The version numbers follow semantic versioning: before 1.0.0, a minor release (0.x.0) can change the API.
 
+## 0.4.0
+
+This release makes the map page fast with large maps. A map with 10,000 nodes now opens in a few
+seconds, and zoom, pan, drag and search stay smooth.
+
+### Changed
+
+- `draw_map()` draws the page with WebGL (sigma.js 4), not with Cytoscape.js. Numbers from a laptop
+  with an Intel UHD 630 graphics chip (`benchmarks/map/run_benchmark.py`):
+
+  | Map | Old page: usable after | New page: usable after | Old: one zoom frame | New: one zoom frame |
+  |---|---|---|---|---|
+  | 1,000 nodes | 80 s | 0.4 s | 83 ms | 17 ms |
+  | 5,000 nodes | did not open in 10 min with the default layout | 1.4 s | 400 ms | 17 ms |
+  | 10,000 nodes | did not open | 2.8 s | - | 17 ms |
+
+- The layout (ForceAtlas2) runs in the background after the page opens. It no longer blocks the
+  page. A filter that shows new nodes places them near their neighbours. It never starts a full
+  layout again. The "Re-arrange" button is now "Stop layout" and "Run layout".
+- A map with more than 5,000 edges hides its edges while you zoom or pan.
+- The search and the sliders wait until you stop typing or moving. A search on 5,000 nodes takes
+  0.17 s, not 0.4 s.
+- The page is smaller: each sentence is stored once, and the edges and relations are stored as
+  tables. A 5,000-node page is 9 MB, not 17 MB.
+- A dragged node stays where you put it.
+
+### Added
+
+- `draw_map(engine=...)`: `"sigma"` (the default, WebGL) or `"cytoscape"` (the old page, for a
+  browser without WebGL 2). A browser without WebGL 2 shows a message on the default page that names
+  this setting.
+- `js/` in the repository builds `theoryminer/data/sigma-bundle.min.js` from pinned versions. Users do
+  not need Node.js. The licences of the bundled packages (all MIT) are in
+  `theoryminer/data/sigma-bundle-LICENSES.md` and at the top of each page.
+- `tests/test_map_page.py`: browser tests of the page (marked slow; they need Playwright).
+
+### Removed
+
+- The module paths `theoryminer.harvest` and `theoryminer.dois` (aliases since 0.3.0). Import the
+  modules from `theoryminer.prepare.harvest` and `theoryminer.prepare.dois`. The functions do not
+  change: `from theoryminer import harvest, extract_dois` works as before.
+
 ## 0.3.0
 
 This release rewrites `download_papers()` and restructures the first stages into folders.

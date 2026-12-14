@@ -1,0 +1,16 @@
+{
+  "name": "theoryminer-map-bundle",
+  "private": true,
+  "description": "Builds theoryminer/data/sigma-bundle.min.js, the JavaScript of the map page. Users do not need this folder.",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "graphology": "0.26.0",
+    "graphology-layout-forceatlas2": "0.10.1",
+    "sigma": "4.1.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

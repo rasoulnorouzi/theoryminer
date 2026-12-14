@@ -100,18 +100,11 @@ def test_the_new_module_paths_give_the_modules():
     assert papers_module.download_papers is theoryminer.download_papers
 
 
-def test_the_old_module_paths_still_work():
-    # Old code and notebooks import theoryminer.harvest and theoryminer.dois. Until 0.4.0 they get the new modules.
-    old_harvest = importlib.import_module("theoryminer.harvest")
-    assert old_harvest is importlib.import_module("theoryminer.prepare.harvest")
-    from theoryminer.dois import _text_dois
-    from theoryminer.download import download_papers
-    assert callable(_text_dois)
-    assert download_papers is theoryminer.download_papers
-
-
-def test_an_old_path_import_does_not_replace_the_public_function():
-    importlib.import_module("theoryminer.harvest")
+def test_the_old_module_paths_are_gone():
+    # Since 0.4.0, theoryminer.harvest is the function only: the module is theoryminer.prepare.harvest.
+    for old_path in ["theoryminer.harvest", "theoryminer.dois"]:
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(old_path)
     from theoryminer import harvest
     assert callable(harvest)
     assert not isinstance(harvest, types.ModuleType)
