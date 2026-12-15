@@ -32,6 +32,9 @@ CROSSREF_URL = "https://api.crossref.org/works/{doi}"
 EUROPE_PMC_URL = ("https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=DOI:%22{doi}%22"
                   "&resultType=core&format=json")
 OSF_DOWNLOAD_URL = "https://osf.io/{osf_id}/download"
+# The NCBI ID converter: DOI -> PMCID. It answers in about 0.2 s. Europe PMC also knows the PMCID,
+# but it sometimes takes 20-60 s per answer (measured 2026-12-15), so the PMC source does not ask it.
+PMC_IDCONV_URL = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/?ids={doi}&format=json&tool=theoryminer"
 PMC_BUCKET = "https://pmc-oa-opendata.s3.amazonaws.com/"     # PMC Open Access data on AWS (NCBI)
 PMC_LIST_URL = PMC_BUCKET + "?list-type=2&prefix={pmcid}."
 DOI_URL = "https://doi.org/{doi}"
@@ -100,21 +103,26 @@ def openalex_urls(doi, work, email):
     return urls, ""
 
 
-def _pmcid(doi, work):
-    """Return the PMCID of the paper ("PMC7444250"), or "" when it is not in PubMed Central.
+def _pmcid(doi, work, email):
+    """Return (pmcid, note): the PMCID of the paper ("PMC7444250"), or "" and the reason.
 
-    OpenAlex gives the PMCID of many papers. Europe PMC gives it for the others.
+    OpenAlex gives the PMCID of many papers. The NCBI ID converter gives it for the others.
+    The note is "not in PubMed Central" only when NCBI answers that it does not have the DOI.
     """
     pmc_url = (work.get("ids") or {}).get("pmcid") or ""
     match = PMCID.search(pmc_url)
     if match:
-        return match.group(1)
-    data, _ = _get_json(EUROPE_PMC_URL.format(doi=quote(doi, safe="")))
-    results = ((data or {}).get("resultList") or {}).get("result") or []
-    for result in results:
-        if result.get("pmcid") and (result.get("doi") or "").lower() == doi:
-            return result["pmcid"]
-    return ""
+        return match.group(1), ""
+    url = PMC_IDCONV_URL.format(doi=quote(doi, safe=""))
+    if email:
+        url += "&email=" + quote(email)
+    data, note = _get_json(url)
+    if data is None:
+        return "", f"NCBI ID converter: {note}"
+    for record in data.get("records") or []:
+        if record.get("pmcid"):
+            return record["pmcid"], ""
+    return "", "not in PubMed Central"
 
 
 def pmc_urls(doi, work, email):
@@ -123,9 +131,9 @@ def pmc_urls(doi, work, email):
     The files of an article are in the folder <PMCID>.<version>/ of the bucket. The PDF of the
     article is <PMCID>.<version>.pdf. The other PDFs in the folder are supplements.
     """
-    pmcid = _pmcid(doi, work)
+    pmcid, note = _pmcid(doi, work, email)
     if not pmcid:
-        return [], "not in PubMed Central"
+        return [], note
     body, _, note = _get(PMC_LIST_URL.format(pmcid=pmcid))
     if note:
         return [], note
@@ -141,13 +149,20 @@ def pmc_urls(doi, work, email):
 
 
 def _europe_pmc_result(doi):
-    """Return the Europe PMC record of a DOI, or {} when Europe PMC does not have it."""
-    data, _ = _get_json(EUROPE_PMC_URL.format(doi=quote(doi, safe="")))
-    results = ((data or {}).get("resultList") or {}).get("result") or []
+    """Return (record, note): the Europe PMC record of a DOI, or {} and the reason.
+
+    The note is "not in Europe PMC" only when Europe PMC answers without the DOI.
+    """
+    data, note = _get_json(EUROPE_PMC_URL.format(doi=quote(doi, safe="")))
+    if data is None:
+        return {}, f"Europe PMC: {note}"
+    results = (data.get("resultList") or {}).get("result") or []
     for result in results:
         if (result.get("doi") or "").lower() == doi:
-            return result
-    return results[0] if results else {}
+            return result, ""
+    if results:
+        return results[0], ""
+    return {}, "not in Europe PMC"
 
 
 def europe_pmc_urls(doi, work, email):
@@ -155,9 +170,9 @@ def europe_pmc_urls(doi, work, email):
 
     Europe PMC holds the full text of many open papers of BMC, Springer and the life sciences.
     """
-    result = _europe_pmc_result(doi)
+    result, note = _europe_pmc_result(doi)
     if not result:
-        return [], "not in Europe PMC"
+        return [], note
     urls = []
     for link in ((result.get("fullTextUrlList") or {}).get("fullTextUrl") or []):
         if link.get("documentStyle") == "pdf" and link.get("availability") == "Free":

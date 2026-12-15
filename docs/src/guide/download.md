@@ -39,6 +39,7 @@ report = download_papers(
 | `sources` | The services to try, in order. See the table below. | `None`: all 9 services in the table below |
 | `respect_robots` | `True` obeys the `robots.txt` file of each website. Set `False` only when you have the right to download from the site. | `True` |
 | `save` | A path for a CSV copy of the result, for example `"outputs/report.csv"`. | `None`: no CSV copy |
+| `workers` | The number of DOIs to download at the same time, from 1 to 16. Each website still gets one request at a time, with 1 second between two requests. | `4` |
 
 `core_api_key` and `serpapi_key` are keys for `tmsr-doi-downloader`, an extra source. Most users do
 not need them. See the [reference page](../reference/download_papers.md).

@@ -19,10 +19,11 @@ import csv
 import os
 import time
 import urllib.error
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from ..prepare.dois import _save_csv
 from ..prepare.pdf import _safe_name
-from .fetch import _fetch_pdf
+from .fetch import _fetch_pdf, start_run
 from .sources import FINDERS, openalex_licence, openalex_work
 from .tmsr import _tmsr_download
 
@@ -38,6 +39,9 @@ ALL_SOURCES = SOURCES + ["tmsr-doi-downloader"]     # every source name that sou
 STATUSES = ["downloaded", "already_there", "skipped_licence", "not_found", "error"]
 REPORT_CSV_NAME = "downloads.csv"     # the file name when save= gives a folder
 REPORT_COLUMNS = ["doi", "status", "source", "licence", "file", "note"]
+WORKERS = 4      # DOIs at the same time. Each site still gets one request at a time, with WAIT between two.
+                 # 4 keeps most workers busy on different sites; more workers mostly wait for OpenAlex
+MAX_WORKERS = 16     # the upper limit of workers=; more threads give no gain and load the sites
 
 
 def _file_name(doi):
@@ -127,16 +131,63 @@ def _download_one(doi, output_dir, licences, sources, settings):
     return _row(doi, "not_found", licence=licence, note="; ".join(notes))
 
 
+def _download_safe(doi, output_dir, licences, sources, settings):
+    """Download one DOI. Return its report row. A network or file error gives an "error" row."""
+    try:
+        return _download_one(doi, output_dir, licences, sources, settings)
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        return _row(doi, "error", note=f"{type(error).__name__}: {error}"[:200])
+
+
+def _download_all(doi_list, output_dir, licences, sources, settings, n_workers):
+    """Download the DOIs with n_workers at the same time. Return the rows in the order of doi_list.
+
+    The progress line shows the count of each status after each DOI.
+    """
+    rows = [None] * len(doi_list)
+    done = []
+    print(_progress_line(done, len(doi_list)), end="")
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        jobs = {}
+        for i, doi in enumerate(doi_list):
+            job = pool.submit(_download_safe, doi, output_dir, licences, sources, settings)
+            jobs[job] = i
+        for job in as_completed(jobs):
+            row = job.result()
+            rows[jobs[job]] = row
+            done.append(row)
+            print("\r" + _progress_line(done, len(doi_list)), end="")
+    print()
+    return rows
+
+
+def _check_workers(workers, sources):
+    """Return the number of workers to use. tmsr-doi-downloader needs 1 (it changes the working folder).
+
+    Example:
+        >>> _check_workers(4, ["openalex"]), _check_workers(4, ["openalex", "tmsr-doi-downloader"])
+        (4, 1)
+    """
+    if not isinstance(workers, int) or isinstance(workers, bool) or not 1 <= workers <= MAX_WORKERS:
+        raise ValueError(f"workers must be a whole number from 1 to {MAX_WORKERS}; got {workers!r}")
+    if "tmsr-doi-downloader" in sources:
+        return 1
+    return workers
+
+
 def download_papers(dois: list | str, output_dir: str, licences: list[str] | None = None,
                     email: str | None = None, sources: list[str] | None = None,
                     respect_robots: bool = True, core_api_key: str | None = None,
-                    serpapi_key: str | None = None, save: str | None = None) -> list[dict]:
+                    serpapi_key: str | None = None, save: str | None = None,
+                    workers: int = WORKERS) -> list[dict]:
     """Download the open-access PDFs of the DOIs into a folder. Return one status row per DOI.
 
     The function asks OpenAlex for the licence of each paper. With `licences`, it downloads
     only the papers with one of those licences. Then it tries the sources in turn until one
     gives a real PDF. A link can give the PDF or a page; for a page, the function follows its
     citation_pdf_url meta tag once. It waits 1 second between two requests to the same site.
+    It works on 4 DOIs at the same time (`workers`). It asks each API once per DOI, gives up on an
+    API after 20 seconds, and skips a site for the rest of the run after 2 timeouts from it.
     A PDF that is already in the folder is not downloaded again, so a stopped run can go on.
     A failed DOI does not stop the run. The function writes the PDFs and the log downloads.csv
     into output_dir (the log keeps the rows of earlier runs, and harvest() reads it to know the
@@ -193,6 +244,12 @@ def download_papers(dois: list | str, output_dir: str, licences: list[str] | Non
         save: Where to write the report rows as a CSV file.
             Values: None, a path that ends with ".csv", or a folder (then <folder>/downloads.csv).
             Default None: write no report file.
+        workers: The number of DOIs that the function downloads at the same time.
+            Values: a whole number from 1 to 16. Each site still gets one request at a time,
+            with 1 second between two requests, so more workers do not load a site more.
+            With "tmsr-doi-downloader" in `sources`, the function always uses 1 worker.
+            Default 4: 4 DOIs at the same time, about 4 times faster than 1 worker when
+            one site is slow.
 
     Returns:
         A list of dicts, one per DOI, with the keys
@@ -206,6 +263,7 @@ def download_papers(dois: list | str, output_dir: str, licences: list[str] | Non
 
     Raises:
         ValueError: when `sources` is empty or holds a name that is not one of the sources above.
+        ValueError: when `workers` is not a whole number from 1 to 16.
 
     Example:
         >>> refs = extract_references("sample_files")                                   # doctest: +SKIP
@@ -214,26 +272,21 @@ def download_papers(dois: list | str, output_dir: str, licences: list[str] | Non
         ('downloaded', 'openalex')
     """
     source_list = _check_sources(sources)
+    n_workers = _check_workers(workers, source_list)
     settings = {"email": email, "core_api_key": core_api_key, "serpapi_key": serpapi_key,
                 "respect_robots": respect_robots}
     doi_list = _doi_list(dois)
     os.makedirs(output_dir, exist_ok=True)
-    rows = []
     start = time.time()
-    for i, doi in enumerate(doi_list):
-        print(f"\r  downloading {i + 1} of {len(doi_list)}", end="")
-        try:
-            rows.append(_download_one(doi, output_dir, licences, source_list, settings))
-        except (urllib.error.URLError, OSError, ValueError) as error:
-            rows.append(_row(doi, "error", note=f"{type(error).__name__}: {error}"[:200]))
-    print()
+    start_run()
+    rows = _download_all(doi_list, output_dir, licences, source_list, settings, n_workers)
 
     # The log in the PDF folder tells harvest() the DOI of each file, also when the PDF does not print it.
     _update_log(output_dir, rows)
     saved_to = ""
     if save:
         saved_to = _save_csv(rows, save, REPORT_CSV_NAME, REPORT_COLUMNS)
-    _print_summary(output_dir, rows, time.time() - start, saved_to, source_list, respect_robots)
+    _print_summary(output_dir, rows, time.time() - start, saved_to, source_list, respect_robots, n_workers)
     return rows
 
 
@@ -255,17 +308,46 @@ def _update_log(output_dir, rows):
     _save_csv(list(by_doi.values()), path, REPORT_CSV_NAME, REPORT_COLUMNS)
 
 
-def _print_summary(output_dir, rows, seconds, saved_to, sources, respect_robots):
-    """Print one short summary of a download_papers() run."""
+def _status_counts(rows):
+    """Return the number of rows of each status, in the order of STATUSES. A missing status counts 0.
+
+    Example:
+        >>> _status_counts([{"status": "downloaded"}, {"status": "not_found"}])["downloaded"]
+        1
+    """
     counts = {}
+    for status in STATUSES:
+        counts[status] = 0
+    for row in rows:
+        counts[row["status"]] += 1
+    return counts
+
+
+def _progress_line(rows, n_dois):
+    """Return the progress line: the DOIs done so far and the number of each status.
+
+    The line shows every status, also a status with 0 rows. So the line never gets shorter,
+    and the next line, which starts with a carriage return, covers it fully.
+
+    Example:
+        >>> _progress_line([{"status": "downloaded"}, {"status": "not_found"}], 10)
+        '  2 of 10 DOIs | downloaded: 1 | already_there: 0 | skipped_licence: 0 | not_found: 1 | error: 0'
+    """
+    counts = _status_counts(rows)
+    parts = [f"{status}: {counts[status]}" for status in STATUSES]
+    return f"  {len(rows)} of {n_dois} DOIs | " + " | ".join(parts)
+
+
+def _print_summary(output_dir, rows, seconds, saved_to, sources, respect_robots, n_workers):
+    """Print one short summary of a download_papers() run."""
+    counts = _status_counts(rows)
     by_source = {}
     for row in rows:
-        counts[row["status"]] = counts.get(row["status"], 0) + 1
         if row["status"] == "downloaded":
             by_source[row["source"]] = by_source.get(row["source"], 0) + 1
-    parts = [f"{status}: {counts[status]}" for status in STATUSES if status in counts]
+    parts = [f"{status}: {counts[status]}" for status in STATUSES if counts[status]]
     print(f"download: {len(rows)} DOIs -> {output_dir} in {seconds / 60:.1f} min")
-    print(f"  sources: {', '.join(sources)} | respect_robots={respect_robots}")
+    print(f"  sources: {', '.join(sources)} | respect_robots={respect_robots} | workers={n_workers}")
     print(f"  {' | '.join(parts)}")
     if by_source:
         print(f"  downloaded from: {by_source}")

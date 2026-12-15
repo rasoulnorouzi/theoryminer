@@ -3,6 +3,40 @@
 Each release of `theoryminer` has one section. The newest release is first.
 The version numbers follow semantic versioning: before 1.0.0, a minor release (0.x.0) can change the API.
 
+## 0.4.1
+
+This release makes `download_papers()` faster, and it stops one slow website from holding up a run.
+
+### Changed
+
+- `download_papers()` works on 4 DOIs at the same time (new setting `workers`, 1 to 16). Each
+  website still gets one request at a time, with 1 second between two requests.
+- The function asks each API once per DOI. Before, PMC and Europe PMC asked Europe PMC the same
+  question, and the Crossref and preprint sources asked Crossref the same question.
+- A request to an API gives up after 20 seconds, not 60 seconds. A PDF download keeps 60 seconds.
+- A website that gives 2 timeouts, or 2 API answers that take more than 10 seconds, is skipped for
+  the rest of the run. The note of each DOI tells this. On 2026-12-15, Europe PMC took 18 to 66
+  seconds for one answer.
+- The progress line shows the count of each status while the run goes on:
+  `12 of 43 DOIs | downloaded: 5 | already_there: 1 | skipped_licence: 2 | not_found: 4 | error: 0`.
+- With `"tmsr-doi-downloader"` in `sources`, the function uses 1 worker, because that tool changes
+  the working folder.
+- The `pmc` source gets the PMCID from the NCBI ID converter (about 0.2 s), not from Europe PMC.
+  So a slow Europe PMC no longer costs the PMC papers.
+- A note tells the real reason when a service does not answer, for example
+  `"Europe PMC: timeout"`. Before, the note said `"not in Europe PMC"` or `"not in PubMed Central"`.
+
+Numbers from 100 DOIs of the benchmark set (`benchmarks/downloader/dois.csv`, every third DOI), on
+2026-12-15, with an email. Europe PMC was slow that day.
+
+| | 0.4.0 | 0.4.1 |
+|---|---|---|
+| time per DOI | 7.7 s | 3.6 s |
+| PDFs found | 37 | 44 |
+
+0.4.1 found 8 PDFs that 0.4.0 did not find. It missed 1 PDF that only Europe PMC had, because the run
+skipped Europe PMC after 2 slow answers.
+
 ## 0.4.0
 
 This release makes the map page fast with large maps. A map with 10,000 nodes now opens in a few

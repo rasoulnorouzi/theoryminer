@@ -37,7 +37,7 @@ def fake_web(monkeypatch):
     """Replace OpenAlex, every GET and robots.txt. Return the list of the urls that were fetched."""
     fetched = []
 
-    def fake_get(url):
+    def fake_get(url, timeout=None):
         fetched.append(url)
         if url.endswith(".pdf"):
             return PDF, url, ""
@@ -246,3 +246,105 @@ def test_crossref_leaves_out_the_links_that_need_a_key(monkeypatch):
     monkeypatch.setattr(sources, "_get_json", lambda url: ({"message": {"link": links}}, ""))
     urls, note = sources.crossref_urls("10.1/x", {}, None)
     assert urls == ["https://pub.org/x.pdf"]
+
+
+# ---- speed: the JSON cache, the slow-site guard, the workers (0.4.1) ----
+
+def test_an_api_url_is_asked_once_per_run(monkeypatch):
+    calls = []
+
+    def fake_request(url, timeout):
+        calls.append((url, timeout))
+        return b'{"a": 1}', url, ""
+
+    monkeypatch.setattr(fetch, "_request", fake_request)
+    monkeypatch.setattr(fetch, "WAIT", 0)
+    fetch.start_run()
+    assert fetch._get_json("https://api.a.org/x") == ({"a": 1}, "")
+    assert fetch._get_json("https://api.a.org/x") == ({"a": 1}, "")
+    assert calls == [("https://api.a.org/x", fetch.API_TIMEOUT)]
+    fetch.start_run()
+    fetch._get_json("https://api.a.org/x")
+    assert len(calls) == 2          # a new run asks again
+
+
+def test_a_site_is_skipped_after_two_timeouts(monkeypatch):
+    calls = []
+
+    def fake_request(url, timeout):
+        calls.append(url)
+        return b"", url, "timeout"
+
+    monkeypatch.setattr(fetch, "_request", fake_request)
+    monkeypatch.setattr(fetch, "WAIT", 0)
+    fetch.start_run()
+    for i in range(4):
+        body, _, note = fetch._get(f"https://slow.org/{i}")
+    assert len(calls) == fetch.MAX_SLOW
+    assert note.startswith("skipped:") and "slow.org" in note
+    assert fetch._get("https://fast.org/1")[2] == "timeout"     # another site is still asked
+    fetch.start_run()
+    assert not fetch._too_slow("https://slow.org")
+
+
+@pytest.mark.parametrize("workers", [0, 17, 2.5, "4", True])
+def test_a_wrong_number_of_workers_is_refused(tmp_path, workers):
+    with pytest.raises(ValueError, match="workers"):
+        download_papers(["10.1/open"], str(tmp_path), workers=workers)
+
+
+def test_tmsr_runs_with_one_worker():
+    assert papers._check_workers(8, ["openalex"]) == 8
+    assert papers._check_workers(8, ["openalex", "tmsr-doi-downloader"]) == 1
+
+
+def test_several_workers_give_the_rows_in_the_input_order(tmp_path, fake_network):
+    dois = list(WORKS) + ["10.1/unknown"]
+    one = download_papers(dois, str(tmp_path / "one"), licences=["cc-by"], workers=1)
+    four = download_papers(dois, str(tmp_path / "four"), licences=["cc-by"], workers=4)
+    assert [row["doi"] for row in four] == dois
+    assert status_of(four) == status_of(one)
+
+
+def test_the_progress_line_counts_each_status(tmp_path, fake_network, capsys):
+    download_papers(list(WORKS), str(tmp_path), licences=["cc-by"])
+    last_line = capsys.readouterr().out.split("\n")[0].split("\r")[-1]
+    assert last_line.startswith(f"  {len(WORKS)} of {len(WORKS)} DOIs | downloaded: 2")
+    assert "skipped_licence: 1" in last_line and "not_found: 2" in last_line
+
+
+def test_a_slow_api_answer_counts_but_a_slow_pdf_does_not(monkeypatch):
+    clock = [1000.0]
+
+    def fake_request(url, timeout):
+        clock[0] += fetch.SLOW_API + 1          # every answer takes 11 s
+        return b"{}", url, ""
+
+    monkeypatch.setattr(fetch, "_request", fake_request)
+    monkeypatch.setattr(fetch.time, "time", lambda: clock[0])
+    monkeypatch.setattr(fetch, "WAIT", 0)
+    fetch.start_run()
+    for i in range(3):
+        fetch._get(f"https://big.org/{i}.pdf")             # a PDF: a slow answer is normal
+    assert not fetch._too_slow("https://big.org")
+    for i in range(fetch.MAX_SLOW):
+        fetch._get_json(f"https://api.slow.org/{i}")
+    assert fetch._too_slow("https://api.slow.org")
+    assert fetch._get_json("https://api.slow.org/next")[1].startswith("skipped:")
+
+
+def test_the_pmcid_comes_from_ncbi_and_a_failure_is_not_called_missing(monkeypatch):
+    answers = {}
+    monkeypatch.setattr(sources, "_get_json", lambda url: answers[url.split("ids=")[1].split("&")[0]])
+    answers["10.1%2Fin"] = ({"records": [{"pmcid": "PMC123"}]}, "")
+    answers["10.1%2Fout"] = ({"records": [{"errmsg": "Identifier not found in PMC"}]}, "")
+    answers["10.1%2Fslow"] = (None, "timeout")
+    assert sources._pmcid("10.1/in", {}, None) == ("PMC123", "")
+    assert sources._pmcid("10.1/out", {}, None) == ("", "not in PubMed Central")
+    assert sources._pmcid("10.1/slow", {}, None) == ("", "NCBI ID converter: timeout")
+    assert sources._pmcid("10.1/x", {"ids": {"pmcid": "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC9"}}, None) == ("PMC9", "")
+
+
+def test_a_failed_europe_pmc_answer_gives_its_reason(monkeypatch):
+    monkeypatch.setattr(sources, "_get_json", lambda url: (None, "HTTP 500"))
+    assert sources.europe_pmc_urls("10.1/a", {}, None) == ([], "Europe PMC: HTTP 500")

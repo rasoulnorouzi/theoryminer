@@ -10,6 +10,7 @@ import http.client
 import http.cookiejar
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -31,9 +32,50 @@ PDF_META_NAME = re.compile(r"""name\s*=\s*["']citation_pdf_url["']""", re.IGNORE
 # The value of a meta tag. Matches 'content="https://a.org/a.pdf"'; not 'name="a"'.
 META_CONTENT = re.compile(r"""content\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
 
+API_TIMEOUT = 20        # seconds before a request to an API (JSON) gives up; a healthy API answers in < 2 s.
+                        # Europe PMC sometimes takes 30-60 s per answer (measured 2026-12-15): give up sooner
+SLOW_API = 10           # seconds; an API answer that takes longer counts as slow (a healthy API answers in < 2 s)
+MAX_SLOW = 2            # after this many slow answers or timeouts from one site, the run skips the site
+
 _OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 _ROBOTS = {}            # {site: robots.txt parser}, read once per site and run
 _LAST_REQUEST = {}      # {site: the time of the last request}, for the wait per site
+# The workers of download_papers() share the dicts below. _LOCK guards them.
+_LOCK = threading.Lock()
+_SITE_LOCKS = {}        # {site: lock}; one request at a time per site, as with one worker
+_JSON = {}              # {url: (data, note)}, every API answer of the run; a second source reads it here
+_SLOW = {}              # {site: the number of slow answers and timeouts in this run}
+
+
+def start_run():
+    """Forget the API answers and the slow-answer counts of an earlier run.
+
+    download_papers() calls this at the start of each run. So a site that was slow in an earlier
+    run gets a new chance, and a new run asks the APIs again.
+    """
+    with _LOCK:
+        _JSON.clear()
+        _SLOW.clear()
+
+
+def _site_lock(site):
+    """Return the lock of the site. Make it at the first request to the site."""
+    with _LOCK:
+        if site not in _SITE_LOCKS:
+            _SITE_LOCKS[site] = threading.Lock()
+        return _SITE_LOCKS[site]
+
+
+def _too_slow(site):
+    """Return True when the site gave MAX_SLOW slow answers or timeouts in this run."""
+    with _LOCK:
+        return _SLOW.get(site, 0) >= MAX_SLOW
+
+
+def _count_slow(site):
+    """Add one slow answer or timeout to the count of the site."""
+    with _LOCK:
+        _SLOW[site] = _SLOW.get(site, 0) + 1
 
 
 def _site(url):
@@ -56,37 +98,68 @@ def _wait_for(site):
         time.sleep(pause)
 
 
-def _get(url):
-    """Return (body, final_url, note) of a GET request. The note is "" on success, else the reason.
-
-    The final url is the url after the redirects. The step waits WAIT seconds between two
-    requests to the same site. It does not wait between two different sites.
-    """
-    site = _site(url)
-    _wait_for(site)
+def _request(url, timeout):
+    """Return (body, final_url, note) of one GET request. The note is "" on success, else the reason."""
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": ACCEPT})
     try:
-        with _OPENER.open(request, timeout=TIMEOUT) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             return response.read(), response.geturl(), ""
     except urllib.error.HTTPError as error:
         return b"", url, f"HTTP {error.code}"
     except TimeoutError:
         return b"", url, "timeout"
-    except (urllib.error.URLError, http.client.HTTPException, OSError) as error:
+    except urllib.error.URLError as error:
+        # A timeout while the connection opens comes as a URLError with a TimeoutError inside.
+        if isinstance(error.reason, TimeoutError):
+            return b"", url, "timeout"
+        return b"", url, "URLError"
+    except (http.client.HTTPException, OSError) as error:
         return b"", url, type(error).__name__
-    finally:
+
+
+def _get(url, timeout=TIMEOUT):
+    """Return (body, final_url, note) of a GET request. The note is "" on success, else the reason.
+
+    The final url is the url after the redirects. The step waits WAIT seconds between two
+    requests to the same site, and it sends one request at a time to a site, also with several
+    workers. It does not wait between two different sites. A timeout counts as a slow answer, and
+    so does an API answer (timeout=API_TIMEOUT) that takes more than SLOW_API seconds; a PDF can
+    take longer. After MAX_SLOW slow answers from a site, the step skips the site for the rest
+    of the run.
+    """
+    site = _site(url)
+    if _too_slow(site):
+        return b"", url, f"skipped: {urlsplit(url).netloc} was slow {MAX_SLOW} times in this run"
+    with _site_lock(site):
+        _wait_for(site)
+        start = time.time()
+        body, final_url, note = _request(url, timeout)
         _LAST_REQUEST[site] = time.time()
+    slow_api = timeout == API_TIMEOUT and time.time() - start > SLOW_API
+    if note == "timeout" or slow_api:
+        _count_slow(site)
+    return body, final_url, note
 
 
 def _get_json(url):
-    """Return (data, note) of a GET request that gives JSON. data is None when the request fails."""
-    body, _, note = _get(url)
-    if note:
-        return None, note
-    try:
-        return json.loads(body), ""
-    except ValueError:
-        return None, "not JSON"
+    """Return (data, note) of a GET request that gives JSON. data is None when the request fails.
+
+    The step asks each url once per run. Two sources that need the same answer (PMC and
+    Europe PMC; Crossref and the preprint source) share it. It gives up after API_TIMEOUT seconds.
+    """
+    with _LOCK:
+        if url in _JSON:
+            return _JSON[url]
+    body, _, note = _get(url, API_TIMEOUT)
+    result = (None, note)
+    if not note:
+        try:
+            result = (json.loads(body), "")
+        except ValueError:
+            result = (None, "not JSON")
+    with _LOCK:
+        _JSON[url] = result
+    return result
 
 
 def _robots_allow(url):
